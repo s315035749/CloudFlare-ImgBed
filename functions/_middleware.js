@@ -45,7 +45,9 @@ async function tryPrecompressedBr(context) {
         if (contentType) headers.set('Content-Type', contentType);
         headers.set('Content-Encoding', 'br');
         headers.set('Vary', 'Accept-Encoding');
-        headers.set('Cache-Control', 'public, max-age=31536000, immutable');
+        // 只让浏览器缓存：CF 边缘不区分 Accept-Encoding 缓存本响应，
+        // 否则 br 正文会被当作原文发给 gzip/identity 客户端导致 JS 解析失败。
+        headers.set('Cache-Control', 'private, max-age=31536000, immutable');
 
         const etag = asset.headers.get('ETag');
         if (etag) headers.set('ETag', etag);
