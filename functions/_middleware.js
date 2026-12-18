@@ -1,7 +1,7 @@
 import { withProjectHeaders } from './utils/projectHeaders.js';
 
 // 可选开关：部署后如发现 JS/CSS 异常，把 ENABLE_PRECOMPRESSED 改为 false 即回退到 Cloudflare 原压缩。
-const ENABLE_PRECOMPRESSED = true;
+const ENABLE_PRECOMPRESSED = false;
 const ENABLE_EARLY_HINTS = true;
 
 const COMPRESSIBLE = /\.(?:js|css)$/i;
