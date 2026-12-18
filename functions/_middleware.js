@@ -33,8 +33,8 @@ async function fetchRawAsset(env, url) {
 // 三种编码都必须由本 middleware 显式读取对应文件，绝不能落到 context.next()，
 // 否则 CF Pages 会把同目录的 .br 当作该 URL 的规范表示，串给所有编码客户端。
 async function tryCompressed(context) {
-    const { request, env } = context;
-    if (!ENABLE_PRECOMPRESSED) return null;
+    const { request, env } = context || {};
+    if (!ENABLE_PRECOMPRESSED || !request) return null;
     if (request.method !== 'GET' && request.method !== 'HEAD') return null;
 
     const url = new URL(request.url);
@@ -87,7 +87,7 @@ async function tryCompressed(context) {
 
 // 让 Cloudflare 在 103 Early Hints 阶段提前下发主资源，抵消连接排队与 TLS 抖动。
 function withEarlyHints(response, request) {
-    if (!ENABLE_EARLY_HINTS || request.method !== 'GET') return response;
+    if (!ENABLE_EARLY_HINTS || !request || request.method !== 'GET') return response;
     if (!(response.headers.get('Content-Type') || '').includes('text/html')) return response;
 
     const headers = new Headers(response.headers);
