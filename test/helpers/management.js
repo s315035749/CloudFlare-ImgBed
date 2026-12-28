@@ -1,3 +1,4 @@
+import { getDatabase } from '../../functions/utils/databaseAdapter.js';
 import assert from 'node:assert/strict';
 import { loadFunction, memoryDatabase } from './loadFunction.js';
 import * as metadataSecurity from '../../functions/utils/metadata/metadataSecurity.js';
@@ -9,7 +10,9 @@ export async function managementFixture() {
     const db = memoryDatabase();
     const objects = new Map();
     const purges = [];
-    const database = { getDatabase: () => db, checkDatabaseConfig: () => ({ usingD1: false }) };
+    const database = {
+        getDatabase: (_, execution) => getDatabase({ img_url: db }, execution),
+    };
     const index = await loadFunction('functions/utils/indexManager.js', database);
     const tools = await loadFunction('functions/upload/uploadTools.js', database);
     const view = await loadFunction('functions/utils/metadata/metadataView.js', {
@@ -19,6 +22,9 @@ export async function managementFixture() {
     });
     const mocks = {
         ...database, ...index, ...tools, ...metadataSecurity, ...view, ...expiryHelpers,
+        purgeFileBatch: async (env, origin, ids) => {
+            for (const id of ids) purges.push(['file', origin + '/file/' + id.split('/').map(encodeURIComponent).join('/')]);
+        },
         purgeCFCache: async (env, url) => { purges.push(['file', url]); },
         purgeRandomFileListCache: async (...args) => { purges.push(['random', ...args]); },
         purgePublicFileListCache: async (...args) => { purges.push(['public', ...args]); },

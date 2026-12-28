@@ -4,13 +4,12 @@
  * 
  * 环境变量：
  *   WORKER_NAME      - Worker 名称（默认 cloudflare-imgbed）
- *   D1_DATABASE_ID   - D1 数据库 ID
+ *   D1_DATABASE_ID   - 指定 D1 数据库 ID。使用 --prepare-database 且未指定 D1 或 KV 时自动创建或复用 D1
  *   KV_NAMESPACE_ID  - KV 命名空间 ID
  *   R2_BUCKET_NAME   - R2 存储桶名称
  *   WORKER_VARS      - JSON 对象，值可直接填写或使用 { value, type: 'text' | 'secret' }
  *                     type 默认 text；secret 单独生成文件供部署后批量上传
  *   WRANGLER_CONFIG - 可选，追加 Wrangler 配置的 JSON 对象
- *   EXPIRY_CLEANUP_CRON - 可选，文件有效期清理的 Cron 表达式（5 段格式，如每 30 分钟一次），不填则不生成定时任务
  */
 
 import { appendFileSync, writeFileSync } from 'fs';
@@ -119,14 +118,19 @@ if (env.WORKER_VARS) {
     }
 }
 
-// 文件有效期清理的定时任务，只接受 5 段 Cron 表达式
-const expiryCron = (env.EXPIRY_CLEANUP_CRON || '').trim();
-if (expiryCron && !/^[0-9A-Za-z*\/,#?-]+(\s+[0-9A-Za-z*\/,#?-]+){4}$/.test(expiryCron)) {
-    console.error('Error: EXPIRY_CLEANUP_CRON must be a 5-field cron expression, for example "*/30 * * * *".');
-    process.exit(1);
+// 先验证用户配置，再按需操作远端数据库。仅生成本地配置时不访问 Cloudflare。
+let databaseId = env.D1_DATABASE_ID;
+let databaseName = 'img_d1';
+if (process.argv.includes('--prepare-database')) {
+    const { prepareWorkerDatabase } = await import('./prepare-database.js');
+    const database = await prepareWorkerDatabase(env);
+    if (database) {
+        databaseId = database.id;
+        databaseName = database.name || databaseName;
+    }
 }
 
-let toml = `name = "${name}"
+let toml = `name = ${tomlString(name)}
 main = "index.js"
 compatibility_date = "2024-08-21"
 compatibility_flags = ["global_fetch_strictly_public"]
@@ -135,18 +139,19 @@ compatibility_flags = ["global_fetch_strictly_public"]
 directory = "../../frontend-dist"
 binding = "ASSETS"
 not_found_handling = "single-page-application"
+run_worker_first = ["/*", "!/js/*", "!/css/*", "!/fonts/*", "!/img/*", "!/entry/*", "!/static/*", "!/.sanyue-build.json"]
 
 [images]
 binding = "IMAGES"
 `;
 
 // D1 数据库
-if (env.D1_DATABASE_ID) {
+if (databaseId) {
     toml += `
 [[d1_databases]]
 binding = "img_d1"
-database_name = "img_d1"
-database_id = "${env.D1_DATABASE_ID}"
+database_name = ${tomlString(databaseName)}
+database_id = ${tomlString(databaseId)}
 `;
 }
 
@@ -168,13 +173,7 @@ bucket_name = "${env.R2_BUCKET_NAME}"
 `;
 }
 
-if (expiryCron) {
-    toml += `
-[triggers]
-crons = [${JSON.stringify(expiryCron.replace(/\s+/g, ' '))}]
-`;
-}
-
+// 省略 triggers，等部署和密钥上传成功后再单独更新定时计划。
 toml += `
 [vars]
 # Secret 类型的变量在部署后单独上传，不写入此配置。

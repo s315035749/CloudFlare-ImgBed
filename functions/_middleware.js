@@ -1,3 +1,4 @@
+import { injectAssetCdnHtml } from './utils/assetCdn.js';
 import { withProjectHeaders } from './utils/projectHeaders.js';
 
 // 可选开关：部署后如发现 JS/CSS 异常，把 ENABLE_PRECOMPRESSED 改为 false 即回退到 Cloudflare 原压缩。
@@ -6,9 +7,9 @@ const ENABLE_EARLY_HINTS = true;
 
 const COMPRESSIBLE = /\.(?:js|css)$/i;
 const PRELOAD_LINKS = [
-    '</js/chunk-vendors.afbfd4cf.js>; rel=preload; as=script',
-    '</js/app.29e6cfda.js>; rel=preload; as=script',
-    '</css/chunk-vendors.c8a4c1c7.css>; rel=preload; as=style',
+    '</js/chunk-vendors.c56dd4e0.js>; rel=preload; as=script',
+    '</js/app.8719ab37.js>; rel=preload; as=script',
+    '</css/chunk-vendors.c6cdc793.css>; rel=preload; as=style',
 ];
 
 function contentTypeOf(pathname) {
@@ -102,9 +103,11 @@ function withEarlyHints(response, request) {
 
 export async function onRequest(context) {
     const runtime = context.data.serverRuntime;
-    context.env.SERVER_RUNTIME = runtime === 'node' || runtime === 'worker' ? runtime : 'pages';
+    context.env.SERVER_RUNTIME = ['node', 'worker', 'edgeone'].includes(runtime) ? runtime : 'pages';
 
     const compressed = await tryCompressed(context);
-    const response = compressed || withEarlyHints(await context.next(), context.request);
-    return withProjectHeaders(response);
+    if (compressed) return withProjectHeaders(compressed);
+    const nextResponse = await context.next();
+    const injected = !runtime ? await injectAssetCdnHtml(context, nextResponse) : nextResponse;
+    return withProjectHeaders(withEarlyHints(injected, context.request));
 }

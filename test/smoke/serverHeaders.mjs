@@ -6,8 +6,9 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createServer } from 'node:net';
 import { SqliteD1 } from '../../deploy/server/sqliteD1.js';
-import { D1Database } from '../../functions/utils/d1Database.js';
+import { getDatabase } from '../../functions/utils/databaseAdapter.js';
 import { LocalR2Storage } from '../../deploy/server/r2Storage.js';
+import { powerShellForm } from '../helpers/powerShellForm.mjs';
 
 // Run the real server in an isolated checkout so no user database or R2 files are touched.
 const root = fileURLToPath(new URL('../..', import.meta.url));
@@ -23,14 +24,33 @@ try {
     await writeFile(join(fixture, 'package.json'), '{"type":"module"}');
     await symlink(join(root, 'node_modules'), join(fixture, 'node_modules'), process.platform === 'win32' ? 'junction' : 'dir');
     await mkdir(join(fixture, 'frontend-dist'));
-    await writeFile(join(fixture, 'frontend-dist/index.html'), '<!doctype html><title>Header test</title>');
+    const spaHtml = [
+        '<!doctype html><html><head><title>Header test</title>',
+        '<!--__SANYUE_ASSET_CDN_START__-->',
+        '<link rel="stylesheet" href="/css/app.css">',
+        '<script defer src="/js/app.js"></script>',
+        '<!--__SANYUE_ASSET_CDN_END__-->',
+        '</head><body><div id="app"></div></body></html>',
+    ].join('');
+    const build = {
+        schemaVersion: 1,
+        packageName: 'cloudflare-imgbed',
+        version: '2.7.9',
+        commit: 'a'.repeat(40),
+        buildId: 'a'.repeat(20),
+        packageVersion: '2.7.9-commit.g' + 'a'.repeat(20),
+        dirty: false,
+        frontendDistSha256: 'b'.repeat(64),
+    };
+    await writeFile(join(fixture, 'frontend-dist/index.html'), spaHtml);
+    await writeFile(join(fixture, 'frontend-dist/.sanyue-build.json'), JSON.stringify(build));
     await writeFile(join(fixture, 'frontend-dist/style.css'), 'body { color: red; }');
 
     await mkdir(join(fixture, 'data'));
     const sqlite = new SqliteD1(join(fixture, 'data/database.sqlite'));
     try {
         sqlite.exec(await readFile(join(fixture, 'database/init.sql'), 'utf8'));
-        const db = new D1Database(sqlite);
+        const db = getDatabase({ img_d1: sqlite });
         await db.put('manage@sysConfig@others', JSON.stringify({ webDAV: { enabled: true, username: 'dav-user', password: 'test-password' } }));
         await db.put('blobs/ab/test-image', '', { metadata: { Channel: 'CloudflareR2', FileName: 'image.png', FileType: 'image/png' } });
         await new LocalR2Storage(join(fixture, 'data/r2')).put('blobs/ab/test-image', 'image-bytes');
@@ -46,7 +66,7 @@ try {
 
     server = spawn(process.execPath, ['--import', './deploy/server/register.mjs', 'deploy/server/index.js'], {
         cwd: fixture,
-        env: { ...process.env, PORT: String(port), EXPIRY_CLEANUP_INTERVAL_MINUTES: '0' },
+        env: { ...process.env, PORT: String(port), MAINTENANCE_CRON: 'off' },
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
     });
@@ -70,10 +90,14 @@ try {
 
     const cases = [
         ['/', {}, 200],
+        ['/index.html', {}, 200],
         ['/dashboard', {}, 200],
         ['/style.css', {}, 200],
         ['/style.css', { method: 'HEAD' }, 200],
         ['/api/userConfig', {}, 200],
+        ['/api/manage/list?action=info', {}, 200],
+        ['/api/manage/list?action=rebuild', {}, 200],
+        ['/api/manage/batch/index/config', {}, 409],
         ['/api/auth/adminLogin', {}, 405],
         ['/api/auth/adminLogin', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{' }, 500],
         ['/missing', { method: 'POST' }, 404],
@@ -85,9 +109,52 @@ try {
         assert.equal(response.headers.get('X-Project'), 'CloudFlare-ImgBed', path);
         assert.equal(response.headers.get('X-Powered-By'), 'SanyueQi', path);
         if (init.method === 'HEAD') assert.equal(body, '');
+        if (path === '/' || path === '/index.html' || path === '/dashboard') {
+            assert.equal(body, spaHtml, `${path} must return complete HTML when CDN is off`);
+            assert.ok(body.includes('<div id="app"></div>'), `${path} missing #app`);
+        }
         if (path === '/style.css' && !init.method) assert.equal(body, 'body { color: red; }');
-        if (path === '/api/userConfig') assert.equal(JSON.parse(body).serverRuntime, 'node');
+        if (path === '/api/userConfig') {
+            const config = JSON.parse(body);
+            assert.equal(config.serverRuntime, 'node');
+            assert.equal(config.supportsIndexRebuild, false);
+        }
+        if (path.endsWith('action=info')) assert.equal(JSON.parse(body).databaseType, 'd1');
+        if (path.endsWith('action=rebuild')) assert.match(body, /No action needed/);
+        if (path.endsWith('/index/config')) assert.equal(JSON.parse(body).code, 'UNSUPPORTED');
     }
+
+    const payload = Buffer.from([0, 255, 128, 13, 10, 45, 45, 0, 1]);
+    const upload = await fetch(origin + '/upload?uploadChannel=cfr2&autoRetry=false', powerShellForm(payload));
+    assert.equal(upload.status, 200);
+    const [{ src }] = await upload.json();
+    const download = await fetch(origin + src);
+    assert.equal(download.status, 200);
+    assert.deepEqual(Buffer.from(await download.arrayBuffer()), payload);
+
+    // 开启 CDN 后验证 /、/index.html、/dashboard 均能收到完整 HTML（含 #app，无 Content-Length 截断），以及 ?local=1 绕过。
+    const enableSqlite = new SqliteD1(join(fixture, 'data/database.sqlite'));
+    try {
+        const db = getDatabase({ img_d1: enableSqlite });
+        await db.put('manage@sysConfig@page', JSON.stringify({
+            assetCdnEnabled: true,
+            assetCdnProvider: 'jsdelivr',
+            assetCdnPin: { build },
+        }));
+    } finally {
+        enableSqlite.db.close();
+    }
+    for (const path of ['/', '/index.html', '/dashboard']) {
+        const response = await fetch(`${origin}${path}`, { signal: AbortSignal.timeout(10000) });
+        const body = await response.text();
+        assert.equal(response.status, 200, path);
+        assert.equal(response.headers.get('Cache-Control'), 'no-store', path);
+        assert.ok(body.includes(`window.__SANYUE_ASSET_CDN__={"base":"https://cdn.jsdelivr.net/npm/cloudflare-imgbed@${build.packageVersion}/frontend-dist","images":true};`), path);
+        assert.ok(body.includes('<div id="app"></div>'), `${path} truncated when CDN is on`);
+        assert.ok(!body.includes('<script defer src="/js/app.js"></script>'), `${path} kept duplicate native script tag`);
+    }
+    const localBypass = await fetch(`${origin}/?local=1`, { signal: AbortSignal.timeout(10000) });
+    assert.equal(await localBypass.text(), spaHtml, '?local=1 must return original local HTML');
 
     const davHeaders = { Origin: 'https://playground.example', Authorization: `Basic ${btoa('dav-user:test-password')}` };
     for (const [path, headers, expected] of [
