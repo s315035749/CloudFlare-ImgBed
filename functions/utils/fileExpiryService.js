@@ -1,6 +1,6 @@
+import { runtimeCapabilities } from '../../deploy/common/runtime.js';
 import { getDatabase } from './databaseAdapter.js';
 import { fetchOthersConfig, fetchUploadConfig } from './sysConfig.js';
-import { batchRemoveFilesFromIndex } from './indexManager.js';
 import { countStorageDeleteRequests, deleteStoredFile } from '../api/manage/delete/[[path]].js';
 import {
     FIXED_SUBREQUESTS, getSubrequestBudget, resolveExpiresAt
@@ -66,7 +66,8 @@ export async function cleanupExpiredFiles(context, { now = Date.now(), limit } =
     const cutoff = now - CLEANUP_GRACE_MS;
     const due = await expiry.list(cutoff, batchSize);
     let hasMore = due.length >= batchSize;
-    const capacity = env.SERVER_RUNTIME === 'node' ? Infinity : Math.max(perFile, budget);
+    const { fileRequestBudget } = runtimeCapabilities(env);
+    const capacity = Number.isFinite(fileRequestBudget) ? Math.max(perFile, budget) : Infinity;
     let remaining = capacity;
 
     let failed = 0;
@@ -105,10 +106,7 @@ export async function cleanupExpiredFiles(context, { now = Date.now(), limit } =
         return { deleted: 0, failed, hasMore };
     }
 
-    // 先移除索引：之后删除失败时文件已到期不可访问，下次清理会再次移除；
-    // 反过来先删记录，索引移除失败后就没有可重试的线索
-    const indexResult = await batchRemoveFilesFromIndex(context, targets.map(target => target.fileId));
-    if (!indexResult.success) {
+    if (expiry.prepareRemoval && !await expiry.prepareRemoval(targets)) {
         return { deleted: 0, failed: failed + targets.length, hasMore };
     }
 
@@ -147,7 +145,7 @@ export async function cleanupExpiredFiles(context, { now = Date.now(), limit } =
  * 同一实例内限频，不额外写入状态；功能关闭时跳过，避免未使用该功能的 KV 部署消耗 list 额度
  */
 export function maybeCleanupExpiredFiles(context, now = Date.now()) {
-    if (context.env.SERVER_RUNTIME !== 'pages') {
+    if (!runtimeCapabilities(context.env).cleanupOnRequest) {
         return;
     }
     if (now - lastOpportunisticRun < OPPORTUNISTIC_INTERVAL_MS) {

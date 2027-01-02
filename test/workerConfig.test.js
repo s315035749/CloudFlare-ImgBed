@@ -40,6 +40,8 @@ describe('Worker deployment config', function () {
         assert.equal(result.status, 0, result.stderr);
         const config = readWorkerConfig({ config: join(directory, 'wrangler.toml') }, { hideWarnings: true });
         assert.equal(config.assets.binding, 'ASSETS');
+        assert.equal(config.cache.enabled, true);
+        assert.equal(config.vars.WORKERS_CACHE_ENABLED, 'true');
         assert.ok(Array.isArray(config.assets.run_worker_first));
         assert.ok(config.assets.run_worker_first.includes('!/js/*'));
         assert.ok(config.assets.run_worker_first.includes('!/css/*'));
@@ -56,7 +58,16 @@ describe('Worker deployment config', function () {
         assert.deepEqual(JSON.parse(readFileSync(join(directory, 'worker-secrets.json'), 'utf8')), { SECRET: 'secret-value' });
     });
 
-    for (const [reason, config] of [['override of a managed binding', '{"assets":{}}'], ['inline triggers', '{"triggers":{}}'], ['malformed JSON', '{']]) {
+    it('can disable Workers Cache without losing other Wrangler settings', () => {
+        const result = generate(JSON.stringify({ cache: { enabled: false }, observability: { enabled: true } }));
+        assert.equal(result.status, 0, result.stderr);
+        const config = readWorkerConfig({ config: join(directory, 'wrangler.toml') }, { hideWarnings: true });
+        assert.equal(config.cache.enabled, false);
+        assert.equal(config.vars.WORKERS_CACHE_ENABLED, 'false');
+        assert.equal(config.observability.enabled, true);
+    });
+
+    for (const [reason, config] of [['invalid cache switch', '{"cache":{"enabled":"false"}}'], ['override of a managed binding', '{"assets":{}}'], ['inline triggers', '{"triggers":{}}'], ['malformed JSON', '{']]) {
         it(`refuses to deploy with ${reason}`, () => {
             const result = generate(config);
             assert.notEqual(result.status, 0);
@@ -137,7 +148,6 @@ describe('Worker database deployment', () => {
             const expected = { id: database.uuid, name: database.name };
             assert.deepEqual(await prepareWorkerDatabase(env, request), expected);
             await binding.prepare("INSERT INTO files (id, metadata) VALUES ('kept.jpg', '{}')").run();
-            await binding.prepare('DROP INDEX idx_files_tags').run();
             await binding.prepare('ALTER TABLE files DROP COLUMN tags').run();
             assert.deepEqual(await prepareWorkerDatabase(env, request), expected);
             assert.deepEqual(await binding.prepare('SELECT id, tags FROM files').first(), { id: 'kept.jpg', tags: null });
@@ -153,7 +163,7 @@ describe('Worker database deployment', () => {
                 return request(url, options);
             }), { id: 'photos-id' });
             const indexes = binding.db.pragma('index_list(files)').map(index => index.name);
-            assert.ok(indexes.includes('idx_files_tags') && indexes.includes('idx_files_expires'));
+            assert.ok(indexes.includes('idx_files_ip_recent') && indexes.includes('idx_files_expires'));
         } finally {
             binding.db.close();
         }
